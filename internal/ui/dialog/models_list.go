@@ -9,15 +9,23 @@ import (
 	"github.com/sahilm/fuzzy"
 )
 
+// filterCache holds precomputed filter strings for each model item.
+type filterCache struct {
+	strings  []string
+	items    []list.FilterableItem
+	groupIdx []int
+}
+
 // ModelsList is a list specifically for model items and groups.
 type ModelsList struct {
 	*list.List
-	groups []ModelGroup
+	groups      []ModelGroup
 	// spacers holds one stable separator per group so filtering keeps
 	// hitting the list's per-item render cache.
-	spacers []list.Item
-	query   string
-	t       *styles.Styles
+	spacers     []list.Item
+	query       string
+	t           *styles.Styles
+	filterCache *filterCache
 }
 
 // NewModelsList creates a new list suitable for model items and groups.
@@ -66,6 +74,7 @@ func (f *ModelsList) setGroups(groups []ModelGroup) {
 	for i := range f.spacers {
 		f.spacers[i] = list.NewSpacerItem(1)
 	}
+	f.filterCache = nil // Invalidate cache when groups change
 }
 
 // SetFilter sets the filter query and updates the list items.
@@ -209,53 +218,93 @@ func (f *ModelsList) VisibleItems() []list.Item {
 		return items
 	}
 
-	items := []list.Item{}
-	var names []string
+	// Build or reuse filter cache
+	if f.filterCache == nil {
+		f.filterCache = f.buildFilterCache()
+	}
 
-	// Match each group's items against the query, prefixed with the group
-	// title so a provider name matches all of its models.
-	for gi := range f.groups {
-		g := &f.groups[gi]
-		name := strings.ToLower(g.Title) + " "
+	cache := f.filterCache
+	if len(cache.items) == 0 {
+		return []list.Item{}
+	}
 
-		names = names[:0]
-		for _, item := range g.Items {
-			names = append(names, name+item.Filter())
+	// Run fuzzy matching once on all items
+	matches := fuzzy.Find(query, cache.strings)
+
+	// Sort matches by score (descending), then by original index (ascending)
+	sort.SliceStable(matches, func(i, j int) bool {
+		if matches[i].Score != matches[j].Score {
+			return matches[i].Score > matches[j].Score
 		}
+		return matches[i].Index < matches[j].Index
+	})
 
-		matches := fuzzy.Find(query, names)
+	// Group matched items by their group index
+	groupMatches := make(map[int][]fuzzy.Match)
+	for _, match := range matches {
+		gi := cache.groupIdx[match.Index]
+		groupMatches[gi] = append(groupMatches[gi], match)
+	}
+
+	// Build result items preserving group order
+	items := []list.Item{}
+	for gi, g := range f.groups {
+		matches := groupMatches[gi]
 		if len(matches) == 0 {
 			continue
 		}
 
-		// Sort by original index to preserve order within the group
+		// Add section header
+		items = append(items, &g)
+
+		name := strings.ToLower(g.Title) + " "
+		// Sort matches within this group by original index to preserve order
 		sort.SliceStable(matches, func(i, j int) bool {
 			return matches[i].Index < matches[j].Index
 		})
 
-		// Add section header
-		items = append(items, g)
 		for _, match := range matches {
-			item := g.Items[match.Index]
-			idxs := []int{}
+			item := cache.items[match.Index].(*ModelItem)
+			// Adjust matched indexes to remove provider name prefix
+			idxs := make([]int, 0, len(match.MatchedIndexes))
 			for _, idx := range match.MatchedIndexes {
-				// Adjusts removing provider name highlights
-				if idx < len(name) {
-					continue
+				if idx >= len(name) {
+					idxs = append(idxs, idx-len(name))
 				}
-				idxs = append(idxs, idx-len(name))
 			}
-
 			match.MatchedIndexes = idxs
-			// Add the matched item
 			item.SetMatch(match)
 			items = append(items, item)
 		}
+
 		// Add a space separator after each provider section
 		items = append(items, f.spacers[gi])
 	}
 
 	return items
+}
+
+// buildFilterCache builds the filter cache for all items.
+func (f *ModelsList) buildFilterCache() *filterCache {
+	var filterStrings []string
+	var items []list.FilterableItem
+	var groupIdx []int
+
+	for gi, g := range f.groups {
+		name := strings.ToLower(g.Title) + " "
+		for _, item := range g.Items {
+			ms := item
+			filterStrings = append(filterStrings, name+ms.Filter())
+			items = append(items, item)
+			groupIdx = append(groupIdx, gi)
+		}
+	}
+
+	return &filterCache{
+		strings:  filterStrings,
+		items:    items,
+		groupIdx: groupIdx,
+	}
 }
 
 // Render renders the filterable list.
