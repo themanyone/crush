@@ -1331,6 +1331,7 @@ func (c *coordinator) buildTools(ctx context.Context, agent config.Agent, isSubA
 		tools.NewSourcegraphTool(nil),
 		tools.NewTodosTool(c.sessions),
 		tools.NewWriteTool(c.lspManager, c.permissions, c.history, c.filetracker, c.cfg.WorkingDir()),
+		tools.NewFinishTool(),
 	)
 	allTools = append(allTools, c.readTools(c.cfg.WorkingDir(), true, model)...)
 
