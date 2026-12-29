@@ -59,6 +59,7 @@ var toolKinds = map[string]acp.ToolKind{
 	tools.TodosToolName:              acp.ToolKindThink,
 
 	tools.QuestionToolName:       acp.ToolKindOther,
+	tools.FinishToolName:         acp.ToolKindOther,
 	crushagent.AgentStopToolName: acp.ToolKindOther,
 }
 
@@ -179,6 +180,8 @@ func toolInfo(cwd, name, input string) (kind acp.ToolKind, title string, locatio
 		title = "Read " + cmp.Or(get("uri"), "MCP resource")
 	case tools.RecallToolName:
 		title = titleJoin("Recall memory", " ", get("id"))
+	case tools.FinishToolName:
+		title = "Mark task complete"
 	}
 	return kind, titleTruncate(cmp.Or(title, name)), locations
 }

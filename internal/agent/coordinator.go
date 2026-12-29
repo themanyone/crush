@@ -1411,13 +1411,15 @@ func (c *coordinator) buildTools(ctx context.Context, agent config.Agent, isSubA
 		return strings.Compare(a.Info().Name, b.Info().Name)
 	})
 
+	// Strict OpenAI-compatible providers reject a whole request when a tool
+	// parameter carries no description, so nothing leaves Crush without one.
+	// Describing before hooking keeps the hook wrapper outermost, which is
+	// the layer that decides whether a call runs at all.
+	filteredTools = tools.DescribeTools(filteredTools)
+
 	// Wrap tools with hook interception for every agent, subagents
 	// included, so a guard hook cannot be sidestepped by delegating.
 	filteredTools = wrapToolsWithHooks(filteredTools, c.hookRunner)
-
-	// Strict OpenAI-compatible providers reject a whole request when a tool
-	// parameter carries no description, so nothing leaves Crush without one.
-	filteredTools = tools.DescribeTools(filteredTools)
 
 	return filteredTools, nil
 }
