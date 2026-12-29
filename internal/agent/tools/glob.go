@@ -8,13 +8,16 @@ import (
 	_ "embed"
 	"fmt"
 	"log/slog"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"text/template"
 
 	"charm.land/fantasy"
+	"github.com/bmatcuk/doublestar/v4"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/filepathext"
 	"github.com/charmbracelet/crush/internal/fsext"
@@ -89,7 +92,12 @@ func NewGlobTool(permissions permission.Service, workingDir string, cfg config.T
 			searchCtx, cancel := context.WithTimeout(ctx, cfg.GetTimeout())
 			defer cancel()
 
-			files, truncated, err := globFiles(searchCtx, walkPattern, realRoot, 100)
+			// The locate database answers filesystem-wide searches far faster
+			// than walking the tree. Inside the working directory ripgrep keeps
+			// the job so .gitignore still applies.
+			useLocate := cfg.GetUseLocate() && !inside
+
+			files, truncated, err := globFiles(searchCtx, walkPattern, realRoot, useLocate, 100)
 			if err != nil {
 				return fantasy.NewTextErrorResponse(fmt.Sprintf("error finding files: %v", err)), nil
 			}
@@ -121,7 +129,17 @@ func NewGlobTool(permissions permission.Service, workingDir string, cfg config.T
 }
 
 // globFiles matches walkPattern below walkRoot, as split by globWalkRoot.
-func globFiles(ctx context.Context, walkPattern, walkRoot string, limit int) ([]string, bool, error) {
+// useLocate lets the locate database answer instead of walking walkRoot;
+// locate is still free to fail, in which case the walk runs anyway.
+func globFiles(ctx context.Context, walkPattern, walkRoot string, useLocate bool, limit int) ([]string, bool, error) {
+	if useLocate {
+		matches, err := runLocate(ctx, walkPattern, walkRoot, limit)
+		if err == nil {
+			return matches, len(matches) >= limit && limit > 0, nil
+		}
+		slog.Warn("Locate execution failed, falling back to ripgrep", "error", err)
+	}
+
 	cmdRg := getRgCmd(ctx, walkPattern)
 	if cmdRg != nil {
 		cmdRg.Dir = walkRoot
@@ -217,4 +235,110 @@ func normalizeFilePaths(paths []string) {
 	for i, p := range paths {
 		paths[i] = filepath.ToSlash(p)
 	}
+}
+
+// locatePattern asks locate for walkPattern below walkRoot. locate has no
+// notion of "zero directories", so "**/" is dropped, and its "*" spans path
+// separators while a pattern with no wildcards matches as a substring: the
+// query is a superset of the glob, which runLocate filters back down.
+func locatePattern(walkRoot, walkPattern string) string {
+	pattern := strings.ReplaceAll(strings.ReplaceAll(walkPattern, "**/", ""), "**", "*")
+	root := strings.TrimSuffix(filepath.ToSlash(walkRoot), "/")
+	if root == "" {
+		return pattern
+	}
+	return root + "/" + pattern
+}
+
+// locateMatch reports whether a locate result is a real match: below
+// walkRoot, matching walkPattern as a glob, and not hidden.
+func locateMatch(walkRoot, walkPattern, match string) bool {
+	rel, err := filepath.Rel(walkRoot, match)
+	if err != nil || !filepath.IsLocal(rel) {
+		return false
+	}
+	matched, err := doublestar.Match(walkPattern, filepath.ToSlash(rel))
+	if err != nil || !matched {
+		return false
+	}
+	return !fsext.SkipHidden(match)
+}
+
+// runLocate answers walkPattern below walkRoot from the locate database,
+// which is much quicker than walking a large tree outside the project.
+func runLocate(ctx context.Context, walkPattern, walkRoot string, limit int) ([]string, error) {
+	bin, err := exec.LookPath("locate")
+	if err != nil {
+		return nil, fmt.Errorf("locate: %w", err)
+	}
+
+	// Cap the raw matches so a broad pattern over "/" cannot dump the whole
+	// database into memory. The pool is wider than the limit because the
+	// checks below discard most of what locate returns.
+	candidatePool := max(limit*20, 1000)
+	cmd := exec.CommandContext(ctx, bin,
+		"-l", strconv.Itoa(candidatePool), locatePattern(walkRoot, walkPattern))
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("locate: %w", err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("locate: %w", err)
+	}
+
+	var matches []string
+	scanner := bufio.NewScanner(stdout)
+	for scanner.Scan() {
+		match := scanner.Text()
+		if match == "" || !locateMatch(walkRoot, walkPattern, match) {
+			continue
+		}
+		// The database is a snapshot, so drop entries that are gone or are
+		// directories, which a walk would never report.
+		info, err := os.Lstat(match)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		matches = append(matches, match)
+		if len(matches) >= candidatePool {
+			break
+		}
+	}
+
+	_ = stdout.Close()
+	waitErr := cmd.Wait()
+	if len(matches) == 0 {
+		// A missing or unreadable database also exits 1, so any complaint on
+		// stderr is a failure: let the walk answer instead of reporting files
+		// that were never searched.
+		if stderr.Len() > 0 {
+			return nil, fmt.Errorf("locate: %s", strings.TrimSpace(stderr.String()))
+		}
+		if waitErr != nil {
+			// Exit 1 with a quiet stderr means no matches at all.
+			if ee, ok := waitErr.(*exec.ExitError); ok && ee.ExitCode() == 1 {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("locate: %w", waitErr)
+		}
+		return nil, nil
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("locate: %w", err)
+	}
+
+	// Shortest paths first, as the ripgrep path does, so the truncation
+	// below keeps the closest matches.
+	sort.SliceStable(matches, func(i, j int) bool {
+		return len(matches[i]) < len(matches[j])
+	})
+
+	if limit > 0 && len(matches) > limit {
+		matches = matches[:limit]
+	}
+	return matches, nil
 }

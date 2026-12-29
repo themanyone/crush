@@ -1595,6 +1595,10 @@
         "timeout": {
           "type": "integer",
           "description": "Timeout for the glob tool call"
+        },
+        "use_locate": {
+          "type": "boolean",
+          "description": "Use the locate command for faster filesystem-wide searches"
         }
       },
       "additionalProperties": false,
